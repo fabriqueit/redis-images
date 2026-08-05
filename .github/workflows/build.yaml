@@ -1,0 +1,202 @@
+name: build
+
+# Publie ghcr.io/<owner>/redis:vX.Y.Z et ghcr.io/<owner>/redis-sentinel:vX.Y.Z
+# à partir des Dockerfile amont OT-CONTAINER-KIT/redis (Apache-2.0).
+#
+# Coût : 0 € tant que le dépôt est public (minutes Actions illimitées,
+# stockage et egress GHCR gratuits pour les packages publics).
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'Tableau JSON de versions, ex. ["7.2.14","7.2.15"]. Vide = versions.json'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - versions.json
+      - Dockerfile
+      - Dockerfile.sentinel
+      - entrypoint.sh
+      - entrypoint-sentinel.sh
+      - setupMasterSlave.sh
+      - healthcheck.sh
+      - healthcheck-Sentinel.sh
+      - redis.conf
+      - sentinel.conf
+      - .github/workflows/build.yaml
+  schedule:
+    # Rebuild hebdomadaire : récupère les correctifs de la base Alpine
+    # (openssl, libstdc++…) sans changer la version de Redis.
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write # signature cosign keyless (OIDC)
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      versions: ${{ steps.set.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - id: set
+        env:
+          # Passage par l'environnement, jamais par interpolation directe
+          # dans le shell (injection de script).
+          INPUT_VERSIONS: ${{ inputs.versions }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSIONS}" ]; then
+            versions=$(printf '%s' "${INPUT_VERSIONS}" | jq -c '.')
+          else
+            versions=$(jq -c '.redis' versions.json)
+          fi
+          echo "Versions à builder : ${versions}"
+          echo "versions=${versions}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.matrix.outputs.versions) }}
+        image:
+          - name: redis
+            dockerfile: Dockerfile
+            build_arg: REDIS_VERSION
+            binary: redis-server
+          - name: redis-sentinel
+            dockerfile: Dockerfile.sentinel
+            build_arg: REDIS_SENTINEL_VERSION
+            binary: redis-sentinel
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Calcul de la référence d'image
+        id: img
+        env:
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ matrix.image.name }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          # GHCR n'accepte que des minuscules dans le namespace.
+          echo "ref=${REGISTRY}/${OWNER,,}/${NAME}:v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # 1. Build local d'abord : on ne publie rien qui n'ait pas été testé.
+      - name: Build (local, pour test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.image.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            ${{ matrix.image.build_arg }}=${{ matrix.version }}
+          tags: ${{ steps.img.outputs.ref }}
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.version }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.version }}
+
+      # 2. Le test qui compte : l'image contient-elle vraiment la version demandée ?
+      #    Sans ça, une erreur de tarball amont passerait inaperçue jusqu'en prod.
+      - name: Smoke test — version du binaire
+        env:
+          REF: ${{ steps.img.outputs.ref }}
+          BINARY: ${{ matrix.image.binary }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          out=$(docker run --rm --entrypoint "/usr/local/bin/${BINARY}" "${REF}" --version)
+          echo "${out}"
+          grep -q "v=${VERSION}" <<<"${out}" \
+            || { echo "::error::version attendue ${VERSION}, obtenue : ${out}"; exit 1; }
+
+      - name: Smoke test — fonctionnel (redis uniquement)
+        if: matrix.image.name == 'redis'
+        env:
+          REF: ${{ steps.img.outputs.ref }}
+        run: |
+          set -euo pipefail
+          docker run -d --name smoke --entrypoint /usr/local/bin/redis-server \
+            "${REF}" --port 6379 --daemonize no
+
+          for _ in $(seq 30); do
+            docker exec smoke /usr/local/bin/redis-cli ping 2>/dev/null | grep -q PONG && break
+            sleep 1
+          done
+
+          docker exec smoke /usr/local/bin/redis-cli ping | grep -q PONG
+          docker exec smoke /usr/local/bin/redis-cli set smoke ok
+          [ "$(docker exec smoke /usr/local/bin/redis-cli get smoke)" = "ok" ]
+
+          # BUILD_TLS=yes est positionné dans le Dockerfile amont : si TLS
+          # n'était pas compilé, `config get tls-port` renverrait du vide.
+          docker exec smoke /usr/local/bin/redis-cli config get tls-port | grep -q tls-port \
+            || { echo "::error::binaire compilé sans support TLS"; exit 1; }
+
+          docker exec smoke /usr/local/bin/redis-cli info server | grep redis_version
+          docker rm -f smoke
+
+      # 3. Publication. Le cache rend cette étape quasi instantanée.
+      - name: Build & push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.image.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            ${{ matrix.image.build_arg }}=${{ matrix.version }}
+          tags: ${{ steps.img.outputs.ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=v${{ matrix.version }}
+            org.opencontainers.image.description=Redis ${{ matrix.version }} (build maison, Dockerfile OT-CONTAINER-KIT)
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.version }}
+          sbom: true
+          provenance: mode=max
+
+      # 4. Signature keyless : rien à stocker, pas de clé à gérer.
+      #    Utile pour justifier la chaîne d'appro auprès d'un DPO.
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Signature cosign
+        env:
+          REF: ${{ steps.img.outputs.ref }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${REF%:*}@${DIGEST}"
+
+      - name: Récapitulatif
+        env:
+          REF: ${{ steps.img.outputs.ref }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### ${REF}"
+            echo ""
+            echo '```'
+            echo "${REF%:*}@${DIGEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

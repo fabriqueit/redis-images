@@ -1,0 +1,6 @@
+{
+  "_comment": "Versions Redis à builder. Ajouter une entrée = un commit, la CI construit et publie redis + redis-sentinel pour chaque version listée. Le workflow version-watch propose automatiquement les nouveaux correctifs de chaque branche mineure listée ici.",
+  "redis": [
+    "7.2.15"
+  ]
+}

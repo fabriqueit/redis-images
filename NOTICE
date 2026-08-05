@@ -1,0 +1,17 @@
+Ce dépôt dérive de https://github.com/OT-CONTAINER-KIT/redis
+Copyright Opstree Solutions, licence Apache 2.0 (voir LICENSE).
+
+Modifications apportées :
+
+- Remplacement de la CI amont (.github/workflows/cd.yaml, manual-release.yaml,
+  auto-redis-version-check.yaml) et des Jenkinsfile par un unique workflow
+  .github/workflows/build.yaml publiant vers ghcr.io au lieu de quay.io.
+- Ajout de versions.json pour piloter les versions buildées.
+- Ajout de tests de fumée (version du binaire, PING/SET/GET, support TLS)
+  avant publication.
+- Ajout d'un SBOM, d'une attestation de provenance et d'une signature cosign.
+
+Les Dockerfile (Dockerfile, Dockerfile.sentinel, Dockerfile.exporter) et les
+scripts d'exécution (entrypoint.sh, entrypoint-sentinel.sh, setupMasterSlave.sh,
+healthcheck.sh, healthcheck-Sentinel.sh, redis.conf, sentinel.conf) sont repris
+sans modification, afin de garantir la compatibilité avec redis-operator.

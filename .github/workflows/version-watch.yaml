@@ -1,0 +1,96 @@
+name: version-watch
+
+# Remplace le workflow amont `auto-redis-version-check`.
+#
+# Pour chaque version listée dans versions.json, cherche le dernier correctif
+# publié DANS LA MÊME BRANCHE MINEURE et ouvre une PR si on est en retard.
+#
+# Le confinement à la branche mineure est volontaire : passer de 7.2.x à 7.4.x
+# ferait sauter le format RDB de 11 à 12, ce qui sortirait nos dumps de la
+# lignée native lisible par Valkey. Un changement de branche mineure reste une
+# décision humaine.
+
+on:
+  schedule:
+    - cron: '0 6 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Chercher les correctifs disponibles
+        id: check
+        run: |
+          set -euo pipefail
+
+          # Tags amont, sans authentification ni quota d'API.
+          git ls-remote --tags --refs https://github.com/redis/redis \
+            | awk '{print $2}' | sed 's|refs/tags/||' | sort -V > /tmp/tags
+
+          changed=0
+          summary=""
+
+          while read -r current; do
+            minor="${current%.*}"
+            latest=$(grep -E "^${minor}\.[0-9]+$" /tmp/tags | tail -1)
+
+            if [ -z "${latest}" ] || [ "${latest}" = "${current}" ]; then
+              echo "${current} : à jour"
+              continue
+            fi
+
+            # sort -V place la plus grande en dernier : si c'est `current`,
+            # on est déjà en avance (build manuel d'une RC par exemple).
+            if [ "$(printf '%s\n%s\n' "${current}" "${latest}" | sort -V | tail -1)" = "${current}" ]; then
+              echo "${current} : déjà en avance sur ${latest}"
+              continue
+            fi
+
+            echo "${current} -> ${latest}"
+            jq --arg old "${current}" --arg new "${latest}" \
+              '.redis |= map(if . == $old then $new else . end)' \
+              versions.json > /tmp/versions.json
+            mv /tmp/versions.json versions.json
+            summary="${summary}- \`${current}\` → \`${latest}\`"$'\n'
+            changed=1
+          done < <(jq -r '.redis[]' versions.json)
+
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+          {
+            echo 'summary<<EOF'
+            printf '%s' "${summary}"
+            echo
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Ouvrir la PR
+        if: steps.check.outputs.changed == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUMMARY: ${{ steps.check.outputs.summary }}
+        run: |
+          set -euo pipefail
+          branch="version-watch/$(jq -r '.redis | join("-")' versions.json)"
+
+          if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
+            echo "PR déjà ouverte pour ${branch}"
+            exit 0
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "${branch}"
+          git add versions.json
+          git commit -m "chore: nouveaux correctifs Redis disponibles"
+          git push -u origin "${branch}"
+
+          gh pr create \
+            --title "chore: nouveaux correctifs Redis disponibles" \
+            --body "$(printf 'Correctifs publiés en amont sur les branches mineures suivies :\n\n%s\nVérifier les notes de version avant de merger : https://github.com/redis/redis/releases\n\nLe build ne se déclenchera qu au merge sur `main` (les PR ouvertes avec GITHUB_TOKEN ne déclenchent pas d autres workflows).' "${SUMMARY}")"
